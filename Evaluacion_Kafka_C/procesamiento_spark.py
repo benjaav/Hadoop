@@ -2,7 +2,7 @@
 # Evaluación Kafka - Forma C
 # Procesamiento Spark de las observaciones de estaciones Bicing publicadas en Kafka.
 #
-# Dos modos de ejecución (dentro del contenedor spark-master):
+# Tres modos de ejecución (dentro del contenedor spark-master):
 #
 #   streaming   -> Spark Structured Streaming (readStream) consume el tópico,
 #                  interpreta el JSON con un esquema explícito, guarda cada
@@ -10,18 +10,23 @@
 #                  acumulados después de cada micro-lote.
 #   indicadores -> corte analítico por lotes: lee las observaciones capturadas
 #                  por el streaming, calcula los indicadores y escribe el JSON final.
+#   estaciones  -> detalle por estación (observación más reciente + nombre y coordenadas
+#                  de station_information.json de Citybikes) para el mapa y la tabla
+#                  del dashboard, y distribución de ocupación. No modifica el JSON final.
 #
 #   /spark/bin/spark-submit --master "local[1]" \
 #     --packages org.apache.spark:spark-sql-kafka-0-10_2.11:2.4.0 \
 #     /tmp/procesamiento_spark.py streaming
 #   /spark/bin/spark-submit --master "local[1]" /tmp/procesamiento_spark.py indicadores
+#   /spark/bin/spark-submit --master "local[1]" /tmp/procesamiento_spark.py estaciones
 import os
 import sys
 
 from pyspark.sql import SparkSession, Window
 from pyspark.sql.functions import (
     col, from_json, row_number, count, sum as sum_, when, lit, round as round_,
-    current_timestamp, date_format, max as max_, min as min_, from_unixtime
+    current_timestamp, date_format, max as max_, min as min_, from_unixtime,
+    explode, trim, coalesce, concat_ws
 )
 from pyspark.sql.types import StructType, StructField, StringType, IntegerType, LongType
 
@@ -32,6 +37,9 @@ OBSERVACIONES = BASE + "/observaciones"
 INDICADORES = BASE + "/indicadores_json"
 INDICADORES_CSV = BASE + "/indicadores_csv"
 COMPARACION_CSV = BASE + "/comparacion_csv"
+ESTACIONES_CSV = BASE + "/estaciones_csv"
+OCUPACION_CSV = BASE + "/ocupacion_csv"
+INFORMACION_ESTACIONES = BASE + "/station_information.json"
 CHECKPOINT = os.getenv("SPARK_CHECKPOINT", "/tmp/checkpoint_bicing_saturacion_benjaav")
 ZONA = "America/Santiago"
 
@@ -191,12 +199,71 @@ def modo_indicadores():
     spark.stop()
 
 
+def modo_estaciones():
+    # Detalle por estación para el dashboard (mapa, tabla y distribución de ocupación).
+    # Usa la misma observación más reciente por estación que los indicadores y la
+    # enriquece con station_information.json de Citybikes (nombre y coordenadas).
+    spark = crear_sesion("Bicing_Saturacion_Estaciones_benjaav")
+    observaciones = spark.read.schema(ESQUEMA_OBSERVACION).json(OBSERVACIONES)
+    recientes = observacion_mas_reciente(observaciones)
+
+    informacion = (spark.read.option("multiLine", "true").json(INFORMACION_ESTACIONES)
+                   .select(explode(col("data.stations")).alias("s"))
+                   .select(col("s.station_id").alias("station_id"),
+                           trim(col("s.name")).alias("nombre"),
+                           col("s.lat").alias("latitud"),
+                           col("s.lon").alias("longitud")))
+
+    capacidad = col("num_bikes_available") + col("num_docks_available")
+    estaciones = (recientes.join(informacion, on="station_id", how="left")
+                  .select(
+                      col("station_id"),
+                      coalesce(col("nombre"), col("station_id")).alias("nombre"),
+                      concat_ws(",", col("latitud"), col("longitud")).alias("ubicacion"),
+                      col("latitud"), col("longitud"),
+                      col("num_bikes_available").alias("bicicletas_disponibles"),
+                      col("num_docks_available").alias("espacios_libres"),
+                      capacidad.alias("capacidad_reportada"),
+                      when(capacidad > 0, round_(col("num_bikes_available") * 100.0 / capacidad, 1))
+                          .alias("ocupacion_pct"),
+                      when(col("num_docks_available") == 0, lit("Sin espacios libres"))
+                          .otherwise(lit("Con espacios libres")).alias("estado_estacion"),
+                      date_format(from_unixtime(col("last_reported")), "yyyy-MM-dd HH:mm:ss")
+                          .alias("ultimo_reporte"))
+                  .cache())
+
+    rango = (when(col("ocupacion_pct").isNull(), lit("Sin capacidad reportada"))
+             .when(col("ocupacion_pct") < 25, lit("1. 0-24 %"))
+             .when(col("ocupacion_pct") < 50, lit("2. 25-49 %"))
+             .when(col("ocupacion_pct") < 75, lit("3. 50-74 %"))
+             .when(col("ocupacion_pct") < 100, lit("4. 75-99 %"))
+             .otherwise(lit("5. 100 % (sin espacios)")))
+    ocupacion = (estaciones.withColumn("rango_ocupacion", rango)
+                 .groupBy("rango_ocupacion")
+                 .agg(count(lit(1)).alias("cantidad_estaciones"))
+                 .orderBy("rango_ocupacion"))
+
+    print("\n===== [BATCH] Detalle por estacion para el dashboard =====")
+    print("[BATCH] estaciones=%d | sin espacios libres=%d | sin nombre en station_information=%d"
+          % (estaciones.count(),
+             estaciones.filter(col("estado_estacion") == "Sin espacios libres").count(),
+             estaciones.filter(col("nombre") == col("station_id")).count()))
+    ocupacion.show(truncate=False)
+
+    estaciones.coalesce(1).write.mode("overwrite").option("header", "true").csv(ESTACIONES_CSV)
+    ocupacion.coalesce(1).write.mode("overwrite").option("header", "true").csv(OCUPACION_CSV)
+    print("[BATCH] CSV generados en", ESTACIONES_CSV, "y", OCUPACION_CSV)
+    spark.stop()
+
+
 if __name__ == "__main__":
     modo = sys.argv[1] if len(sys.argv) > 1 else "streaming"
     if modo == "streaming":
         modo_streaming()
     elif modo == "indicadores":
         modo_indicadores()
+    elif modo == "estaciones":
+        modo_estaciones()
     else:
-        print("Modo no reconocido. Use: streaming | indicadores")
+        print("Modo no reconocido. Use: streaming | indicadores | estaciones")
         sys.exit(1)

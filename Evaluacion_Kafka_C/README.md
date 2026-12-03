@@ -16,8 +16,10 @@ https://lookerstudio.google.com/reporting/221e324e-6c7c-4699-86ac-580d42c2ff2f
 | Archivo | Descripción |
 |---|---|
 | `productor_citybikes.py` | Consulta `https://api.citybik.es/gbfs/2/bicing/station_status.json` cada `INTERVALO` segundos y publica cada estación como un mensaje JSON independiente, con `station_id` como clave. Imprime la partición y el offset confirmados por Kafka. |
-| `procesamiento_spark.py` | Modo `streaming`: `readStream` desde Kafka con esquema explícito y checkpoint propio; guarda cada micro-lote como JSON y muestra los indicadores. Modo `indicadores`: corte analítico por lotes que genera el JSON final. |
+| `procesamiento_spark.py` | Modo `streaming`: `readStream` desde Kafka con esquema explícito y checkpoint propio; guarda cada micro-lote como JSON y muestra los indicadores. Modo `indicadores`: corte analítico por lotes que genera el JSON final. Modo `estaciones`: detalle por estación para el dashboard. |
 | `resultados/indicadores.json` | Archivo JSON original generado por Spark. |
+| `resultados/indicadores.csv`, `resultados/comparacion.csv` | Mismos indicadores en CSV y la comparación con/sin espacios libres (pestañas Indicadores y Comparacion de Google Sheets). |
+| `resultados/estaciones.csv`, `resultados/ocupacion.csv` | Detalle por estación (observación más reciente, nombre y coordenadas) y distribución de ocupación, generados por Spark en modo `estaciones` para el mapa, la tabla y el histograma del dashboard. |
 | `evidencias/kafka.png` | Tópico con 3 particiones y replicación 1, confirmaciones de partición/offset y offsets del tópico. |
 | `evidencias/spark.png` | Micro-lotes de Structured Streaming y el cálculo analítico posterior. |
 
@@ -64,10 +66,24 @@ https://lookerstudio.google.com/reporting/221e324e-6c7c-4699-86ac-580d42c2ff2f
 
    Spark también genera `indicadores_csv` y `comparacion_csv`, que se importan manualmente a Google Sheets.
 
+5. Detalle por estación para el dashboard (no modifica `indicadores.json`). `station_information.json` es el feed de Citybikes con el nombre y las coordenadas de cada estación:
+
+   ```bash
+   curl -s -o station_information.json https://api.citybik.es/gbfs/2/bicing/station_information.json
+   sudo docker cp station_information.json spark-master:/tmp/bicing_benjaav/station_information.json
+   sudo docker exec -it -e PYSPARK_PYTHON=python3 spark-master bash -lc \n     '/spark/bin/spark-submit --master local[1] /tmp/procesamiento_spark.py estaciones 2>&1 | grep -vE " INFO |WARN"'
+   ```
+
 ## Resultados del corte analítico publicado
 
 Corte del 3 de diciembre de 2026, `fecha_calculo` 19:09:49 (America/Santiago), calculado sobre 2735 observaciones capturadas por el streaming (offsets finales del tópico: partición 0 → 800, partición 1 → 880, partición 2 → 1055).
 Los valores están en `resultados/indicadores.json`, que es el archivo original generado por Spark.
+
+## Dashboard
+
+La hoja de Google Sheets contiene las pestañas `Indicadores`, `Comparacion`, `Estaciones` y `Ocupacion`, cargadas desde los CSV generados por Spark. El dashboard muestra: tarjetas con total de estaciones, estaciones sin y con espacios libres y porcentaje; la comparación con/sin espacios libres; la distribución de ocupación (bicicletas / capacidad reportada); un mapa de las 547 estaciones coloreado por estado y la tabla de las estaciones sin espacios libres. Ningún indicador se recalcula en Sheets ni en Looker Studio.
+
+De las 17 estaciones sin espacios libres, 12 están llenas de bicicletas (ocupación 100 %) y 5 reportan 0 bicicletas y 0 espacios (capacidad reportada 0, probablemente fuera de servicio); todas cumplen `num_docks_available = 0`.
 
 ## Decisiones técnicas
 

@@ -9,7 +9,7 @@ Solución Near Real-Time para medir la saturación de las estaciones Bicing de B
 
 ## Dashboard público (Looker Studio)
 
-URL_DASHBOARD
+https://lookerstudio.google.com/reporting/221e324e-6c7c-4699-86ac-580d42c2ff2f
 
 ## Contenido
 
